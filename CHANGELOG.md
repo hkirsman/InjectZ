@@ -1,3 +1,8 @@
+# 0.3.42 — Local server for other apps
+
+- Add **Inject Z → Local Server**: other apps can send a photo over HTTP (`GET /health`, `POST /transform`) and get a Parallel JPEG back, made with the engine and settings chosen in the window. Off by default; this Mac only unless network access is turned on.
+- `POST /transform` takes an optional `depth_target` field: with SHARP, that request uses Auto depth with its own target.
+
 # 0.3.41 — Auto depth for SHARP
 
 - Add two Auto choices to SHARP's Depth menu. Each photo gets the camera separation that puts its nearest subject and far background a set share of one eye's width apart, instead of one fixed value for every photo: about 3% with **Auto (strong)**, now the default, or 1.5% with **Auto (comfortable)**. Close-ups no longer come out far too deep, distant views such as aerial shots get the wider separation they need (up to 0.500), and the chosen value is in the output filename.
