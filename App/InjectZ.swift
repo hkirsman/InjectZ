@@ -3,6 +3,8 @@ import Darwin
 import Cocoa
 import UniformTypeIdentifiers
 import ApplicationServices
+import Network
+import CryptoKit
 
 // Coordinates correspond to the upright image, normalized from its top-left.
 final class WigglePivotImageView: NSView {
@@ -75,7 +77,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var pendingLaunchPhotos: [URL] = []
     private var selectedBatch: [URL] = []
     private var batchRemaining: [URL] = []
-    private var batchActive = false
+    private(set) var batchActive = false
     private var batchStartedAsync = false
     private var batchTotal = 0
     private var batchCompleted = 0
@@ -245,6 +247,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         buildUI()
         InjectZUpdates.shared.register()
         mainUIReady = true
+        InjectZLocalServer.shared.startIfEnabled()
         if !pendingLaunchPhotos.isEmpty {
             let photos = pendingLaunchPhotos
             pendingLaunchPhotos.removeAll()
@@ -334,6 +337,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let audioItem = NSMenuItem(title: "Audio Alerts…", action: #selector(InjectZAudioAlerts.showSettings), keyEquivalent: "")
         audioItem.target = InjectZAudioAlerts.shared
         appMenu.addItem(audioItem)
+        InjectZLocalServer.shared.app = self
+        appMenu.addItem(InjectZLocalServer.shared.menu())
         appMenu.addItem(NSMenuItem.separator())
 
         let quitItem = NSMenuItem(
@@ -805,6 +810,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         window.contentMinSize = NSSize(width: 600, height: 580)
         window.setContentSize(NSSize(width: 600, height: 580))
         updateOptionsLayout()
+        // Placed last, from the final position of Convert, with the status line below it.
+        InjectZLocalServer.shared.addControls(to: c, below: convertButton.frame.minY)
+        statusLabel.setFrameOrigin(NSPoint(x: statusLabel.frame.origin.x, y: convertButton.frame.minY - 74))
         window.center()
 
         window.makeKeyAndOrderFront(nil)
@@ -1303,7 +1311,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func startIW3ModelInstall(_ name: String) {
-        guard !batchActive, convertButton.isEnabled, iw3VideoProcess?.isRunning != true else {
+        guard !batchActive, convertButton.isEnabled, iw3VideoProcess?.isRunning != true,
+              !InjectZLocalServer.shared.converting else {
             statusLabel.stringValue = "Finish the Inject Z conversion or close its video window before installing a model."
             iw3ModelPopup.selectItem(withTitle: iw3LastModel); return
         }
@@ -1355,6 +1364,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     @objc func openIW3Video() {
         if iw3ModelInstall?.isRunning == true {
             statusLabel.stringValue = "Wait for the model installation to finish."
+            return
+        }
+        if InjectZLocalServer.shared.converting {
+            statusLabel.stringValue = "Converting a photo for another app. Try again when it finishes."
             return
         }
         if let process = iw3VideoProcess, process.isRunning {
@@ -1884,6 +1897,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     @objc func convert() {
         guard !batchActive else { return }
+        guard !InjectZLocalServer.shared.converting else {
+            statusLabel.stringValue = "Converting a photo for another app. Try again when it finishes."
+            return
+        }
         if let editor = sharpDepthEditor, editor.task.isRunning {
             statusLabel.stringValue = "Finish the editor session first: SHARP menu → Close Editor Session."
             return
@@ -1894,6 +1911,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     @objc func generateDepthMap() {
         guard !batchActive else { return }
+        guard !InjectZLocalServer.shared.converting else {
+            statusLabel.stringValue = "Converting a photo for another app. Try again when it finishes."
+            return
+        }
         runConversion(depthMapOnly: true)
     }
 
@@ -2011,80 +2032,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             statusLabel.stringValue = "Depth map export currently requires IW3."
             return
         }
-        let format = "parallel" // Render once; the format helper creates every checked output.
         let home = FileManager.default.homeDirectoryForCurrentUser
         let root = home.appendingPathComponent("InjectZ")
-        let outputDir: URL
-        let task = Process()
-        var env = ProcessInfo.processInfo.environment
-        let existingPath = env["PATH"] ?? "/usr/bin:/bin:/usr/sbin:/sbin"
-        env["PATH"] = "/opt/homebrew/bin:/usr/local/bin:" + existingPath
-        let depth: String
-
-        if isIW3 {
-            // Each conversion gets its own output directory so the resulting
-            // filename can be discovered without guessing IW3's naming scheme.
-            let iw3Root = root.appendingPathComponent("Development/IW3")
-            let source = iw3Root.appendingPathComponent("nunif")
-            let python = iw3Root.appendingPathComponent("python/bin/python")
-            let runDir = iw3Root.appendingPathComponent("TestOutput/InjectZ-" + UUID().uuidString)
-            let cache = iw3Root.appendingPathComponent("Cache")
-            do {
-                try FileManager.default.createDirectory(at: runDir, withIntermediateDirectories: true)
-                try FileManager.default.createDirectory(at: cache, withIntermediateDirectories: true)
-            } catch {
-                statusLabel.stringValue = "Could not create IW3 output folder: \(error.localizedDescription)"
-                return
-            }
-            guard FileManager.default.isExecutableFile(atPath: python.path),
-                  FileManager.default.fileExists(atPath: source.appendingPathComponent("iw3/__main__.py").path) else {
-                statusLabel.stringValue = "IW3 development runtime is missing."
-                return
-            }
-            let legacy = depthPopup.indexOfSelectedItem == 6 ? iw3LegacyStrength : nil
-            let target = selectedDepthPercent()
-            depth = legacy.map { String(format: "%.3f", $0) } ?? String(format: "%.15g", target)
-            outputDir = runDir
-            task.executableURL = python
-            task.currentDirectoryURL = source
-            let convergence = Double(convergenceField?.stringValue ?? "0.25") ?? 0.25
-            let foreground = Double(foregroundField?.stringValue ?? "0") ?? 0
-            guard (0...1).contains(convergence), (-3...3).contains(foreground) else {
-                statusLabel.stringValue = "Advanced convergence or foreground scale is out of range."
-                return
-            }
-            var args = [root.appendingPathComponent("Development/IW3/photo_iw3.py").path, "-i", photo.path, "-o", runDir.path,
-                        "--method", methodPopup?.titleOfSelectedItem ?? "forward_inpaint", "--divergence", legacy.map { String($0) } ?? String(min(6.0, target)),
-                        "--convergence", String(convergence), "--depth-model",
-                        self.iw3ModelPopup.titleOfSelectedItem ?? "DepthPro"]
-            if !depthMapOnly && legacy == nil { args += ["--injectz-target-depth", String(target)] }
-            if foreground != 0 { args += ["--foreground-scale", String(foreground)] }
-            if allowWindowViolations.state == .off && preserveBorder?.state != .off { args.append("--preserve-screen-border") }
-            if depthAA?.state == .on { args.append("--depth-aa") }
-            if depthMapOnly { args += ["--export", "--export-depth-fit"] }
-            else if allowWindowViolations.state == .off { args.append("--injectz-protect-window") }
-            args += ["--yes"]
-            let extra = extraIW3Arguments()
-            if !extra.contains("--inpaint-model") { args += ["--inpaint-model", "light_inpaint_v1"] }
-            if !extra.contains("--video-codec") { args += ["--video-codec", "libx264"] }
-            args += extra
-            task.arguments = args
-            env["HF_HOME"] = cache.appendingPathComponent("huggingface").path
-            env["TORCH_HOME"] = cache.appendingPathComponent("torch").path
-            env["HF_HUB_OFFLINE"] = "1"
-        } else {
-            let selection = depthPopup.indexOfSelectedItem
-            let legacy = selection == 6 ? sharpLegacyBaseline : nil
-            let percentage = selection == 5 ? sharpCustomPercent : [2.0, 3.0, 5.0, 7.0, 9.0][max(0, min(4, selection))]
-            depth = legacy.map { String(format: "%.3f", $0) } ?? String(format: "%.15g", percentage)
-            outputDir = root.appendingPathComponent("output/InjectZ-" + UUID().uuidString)
-            do { try FileManager.default.createDirectory(at: outputDir, withIntermediateDirectories: true) }
-            catch { statusLabel.stringValue = "Could not create SHARP working folder: \(error.localizedDescription)"; return }
-            task.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
-            var args = [root.appendingPathComponent("injectz_engine.py").path,
-                        photo.path, "--depth", "very-strong", "--format", format, "--output-dir", outputDir.path]
-            if let legacy = legacy { args += ["--baseline", String(legacy)] }
-            else { args += ["--auto-depth", String(percentage)] }
+        let command: EngineCommand
+        switch makeEngineCommand(photo: photo, isIW3: isIW3, depthMapOnly: depthMapOnly) {
+        case .success(let made): command = made
+        case .failure(let error): statusLabel.stringValue = error.message; return
+        }
+        let outputDir = command.outputDir
+        let depth = command.depth
+        var args = command.arguments
+        if !isIW3 {
             // A stem-only SHARP cache can otherwise reuse another folder's photo.
             if batchActive { args.append("--rebuild") }
             if keepEyes.state == .on && !existingStereo { args.append("--keep-eyes") }
@@ -2107,14 +2065,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 if !wantsAnimation { args.append("--no-wiggle-video") }
                 if !zoomMode { args += ["--wiggle-pivot-request", outputDir.appendingPathComponent("wiggle-pivot.request").path] }
             }
-            if softenSharpEdges?.state == .on {
-                args += ["--soften-depth-edges", "--edge-soften-radius", String(edgeRadius?.doubleValue ?? 2),
-                         "--edge-soften-strength", String(edgeStrength?.doubleValue ?? 0.35)]
-            }
-            if allowWindowViolations.state == .on { args.append("--allow-window-violations") }
-            task.arguments = args
         }
-        task.environment = env
+        let task = Process()
+        task.executableURL = command.executable
+        task.currentDirectoryURL = command.workingDirectory
+        task.arguments = args
+        task.environment = command.environment
         let conversionStarted = Date()
         convertButton.isEnabled = false
         depthMapButton.isEnabled = false
@@ -2352,6 +2308,110 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 }
             }
         }
+    }
+
+    struct EngineCommand {
+        let executable: URL
+        let workingDirectory: URL?
+        let arguments: [String]
+        let environment: [String: String]
+        let outputDir: URL
+        let depth: String
+    }
+
+    struct EngineCommandError: Error { let message: String }
+
+    /// The engine run shared by the window and the local server: SHARP or IW3
+    /// renders one parallel image with the depth and window settings chosen in
+    /// the window. The window adds wigglegram, keep-eyes and batch options.
+    /// Read the window's controls, so call it on the main thread.
+    /// autoDepthTarget makes SHARP aim at this near-to-far disparity (a share
+    /// of the eye width, so 0.03 is 3%), whatever the Depth menu shows.
+    func makeEngineCommand(photo: URL, isIW3: Bool, depthMapOnly: Bool,
+                           autoDepthTarget: Double? = nil) -> Result<EngineCommand, EngineCommandError> {
+        let format = "parallel" // Render once; the format helper creates every checked output.
+        let home = FileManager.default.homeDirectoryForCurrentUser
+        let root = home.appendingPathComponent("InjectZ")
+        let outputDir: URL
+        let executable: URL
+        var workingDirectory: URL? = nil
+        let arguments: [String]
+        var env = ProcessInfo.processInfo.environment
+        let existingPath = env["PATH"] ?? "/usr/bin:/bin:/usr/sbin:/sbin"
+        env["PATH"] = "/opt/homebrew/bin:/usr/local/bin:" + existingPath
+        let depth: String
+
+        if isIW3 {
+            // Each conversion gets its own output directory so the resulting
+            // filename can be discovered without guessing IW3's naming scheme.
+            let iw3Root = root.appendingPathComponent("Development/IW3")
+            let source = iw3Root.appendingPathComponent("nunif")
+            let python = iw3Root.appendingPathComponent("python/bin/python")
+            let runDir = iw3Root.appendingPathComponent("TestOutput/InjectZ-" + UUID().uuidString)
+            let cache = iw3Root.appendingPathComponent("Cache")
+            do {
+                try FileManager.default.createDirectory(at: runDir, withIntermediateDirectories: true)
+                try FileManager.default.createDirectory(at: cache, withIntermediateDirectories: true)
+            } catch {
+                return .failure(EngineCommandError(message: "Could not create IW3 output folder: \(error.localizedDescription)"))
+            }
+            guard FileManager.default.isExecutableFile(atPath: python.path),
+                  FileManager.default.fileExists(atPath: source.appendingPathComponent("iw3/__main__.py").path) else {
+                return .failure(EngineCommandError(message: "IW3 development runtime is missing."))
+            }
+            let legacy = depthPopup.indexOfSelectedItem == 6 ? iw3LegacyStrength : nil
+            let target = selectedDepthPercent()
+            depth = legacy.map { String(format: "%.3f", $0) } ?? String(format: "%.15g", target)
+            outputDir = runDir
+            executable = python
+            workingDirectory = source
+            let convergence = Double(convergenceField?.stringValue ?? "0.25") ?? 0.25
+            let foreground = Double(foregroundField?.stringValue ?? "0") ?? 0
+            guard (0...1).contains(convergence), (-3...3).contains(foreground) else {
+                return .failure(EngineCommandError(message: "Advanced convergence or foreground scale is out of range."))
+            }
+            var args = [root.appendingPathComponent("Development/IW3/photo_iw3.py").path, "-i", photo.path, "-o", runDir.path,
+                        "--method", methodPopup?.titleOfSelectedItem ?? "forward_inpaint", "--divergence", legacy.map { String($0) } ?? String(min(6.0, target)),
+                        "--convergence", String(convergence), "--depth-model",
+                        self.iw3ModelPopup.titleOfSelectedItem ?? "DepthPro"]
+            if !depthMapOnly && legacy == nil { args += ["--injectz-target-depth", String(target)] }
+            if foreground != 0 { args += ["--foreground-scale", String(foreground)] }
+            if allowWindowViolations.state == .off && preserveBorder?.state != .off { args.append("--preserve-screen-border") }
+            if depthAA?.state == .on { args.append("--depth-aa") }
+            if depthMapOnly { args += ["--export", "--export-depth-fit"] }
+            else if allowWindowViolations.state == .off { args.append("--injectz-protect-window") }
+            args += ["--yes"]
+            let extra = extraIW3Arguments()
+            if !extra.contains("--inpaint-model") { args += ["--inpaint-model", "light_inpaint_v1"] }
+            if !extra.contains("--video-codec") { args += ["--video-codec", "libx264"] }
+            args += extra
+            arguments = args
+            env["HF_HOME"] = cache.appendingPathComponent("huggingface").path
+            env["TORCH_HOME"] = cache.appendingPathComponent("torch").path
+            env["HF_HUB_OFFLINE"] = "1"
+        } else {
+            let selection = depthPopup.indexOfSelectedItem
+            let legacy = autoDepthTarget == nil && selection == 6 ? sharpLegacyBaseline : nil
+            let percentage = autoDepthTarget.map { $0 * 100 }
+                ?? (selection == 5 ? sharpCustomPercent : [2.0, 3.0, 5.0, 7.0, 9.0][max(0, min(4, selection))])
+            depth = legacy.map { String(format: "%.3f", $0) } ?? String(format: "%.15g", percentage)
+            outputDir = root.appendingPathComponent("output/InjectZ-" + UUID().uuidString)
+            do { try FileManager.default.createDirectory(at: outputDir, withIntermediateDirectories: true) }
+            catch { return .failure(EngineCommandError(message: "Could not create SHARP working folder: \(error.localizedDescription)")) }
+            executable = URL(fileURLWithPath: "/usr/bin/python3")
+            var args = [root.appendingPathComponent("injectz_engine.py").path,
+                        photo.path, "--depth", "very-strong", "--format", format, "--output-dir", outputDir.path]
+            if let legacy = legacy { args += ["--baseline", String(legacy)] }
+            else { args += ["--auto-depth", String(percentage)] }
+            if softenSharpEdges?.state == .on {
+                args += ["--soften-depth-edges", "--edge-soften-radius", String(edgeRadius?.doubleValue ?? 2),
+                         "--edge-soften-strength", String(edgeStrength?.doubleValue ?? 0.35)]
+            }
+            if allowWindowViolations.state == .on { args.append("--allow-window-violations") }
+            arguments = args
+        }
+        return .success(EngineCommand(executable: executable, workingDirectory: workingDirectory, arguments: arguments,
+                                      environment: env, outputDir: outputDir, depth: depth))
     }
 
     func emitFormats(from parallel: URL, source: URL, engine: String, depth: String, formats: [String], inputFormat: String = "parallel", rightEye: URL? = nil) -> [URL]? {
@@ -3407,7 +3467,7 @@ final class SharpDepthEditorController: NSObject, NSWindowDelegate, WKNavigation
 
 extension AppDelegate {
     @objc func showSharpDepthEditor() {
-        guard convertButton.isEnabled && !batchActive else {
+        guard convertButton.isEnabled && !batchActive && !InjectZLocalServer.shared.converting else {
             statusLabel.stringValue = "Wait for the current conversion to finish before editing depth."
             return
         }
@@ -3734,6 +3794,7 @@ final class InjectZUpdates {
     }
     private func busy(_ owner: AppDelegate) -> Bool {
         if owner.convertButton?.isEnabled == false { return true }
+        if InjectZLocalServer.shared.converting || InjectZLocalServer.shared.hasRequests { return true }
         if let editor = owner.sharpDepthEditor, editor.task.isRunning { return true }
         return false
     }
@@ -3796,3 +3857,563 @@ func injectZStartupUpdateLock() -> Int32 {
     Darwin.close(descriptor); exit(1)
 }
 
+
+// MARK: - Local server
+
+/// Lets other apps send a photo and get a side-by-side stereo JPEG back.
+/// Off by default. GET /health says whether conversions can run; POST
+/// /transform takes a multipart `file` field and answers with the parallel
+/// (left | right) render made with the engine and settings chosen in the
+/// window. Listens on this Mac only unless network access is turned on.
+final class InjectZLocalServer: NSObject {
+    static let shared = InjectZLocalServer()
+    static let port: UInt16 = 8768
+    private static let enabledKey = "InjectZLocalServerEnabled"
+    private static let networkKey = "InjectZLocalServerAllowNetwork"
+    private static let maxBody = 128 * 1024 * 1024
+    /// Largest photo accepted, in pixels (above the 200 MP of current phone cameras).
+    private static let maxPhotoPixels = 250_000_000
+    /// Requests held at once, the running one included; more get 503.
+    private static let maxPending = 4
+    /// Open connections at once, uploads still being read included.
+    private static let maxConnections = 8
+    /// Time a client has to send its whole request; a waiting conversion is not limited.
+    private static let receiveTimeout: TimeInterval = 120
+    private static let maxHeader = 64 * 1024
+
+    weak var app: AppDelegate?
+    private var listener: NWListener?
+    private let networkQueue = DispatchQueue(label: "InjectZ.LocalServer")
+    /// One conversion at a time; later requests wait their turn.
+    private let workQueue = DispatchQueue(label: "InjectZ.LocalServer.Work")
+    private var status = "Off"
+    /// Network queue only.
+    private var pending = 0
+    /// Network queue only.
+    private var connections = 0
+    /// Main thread only: an engine run for another app is under way, so the
+    /// window waits; the window's own runs make the server wait in turn.
+    private(set) var converting = false
+
+    /// Any photo from another app received and not yet answered.
+    var hasRequests: Bool { networkQueue.sync { pending > 0 } }
+    private var statusItem: NSMenuItem?
+    private var enabledItem: NSMenuItem?
+    private var networkItem: NSMenuItem?
+    private var startButton: NSButton?
+    private var statusField: NSTextField?
+    private var copyButton: NSButton?
+
+    var enabled: Bool {
+        get { UserDefaults.standard.bool(forKey: Self.enabledKey) }
+        set { UserDefaults.standard.set(newValue, forKey: Self.enabledKey) }
+    }
+    var allowNetwork: Bool {
+        get { UserDefaults.standard.bool(forKey: Self.networkKey) }
+        set { UserDefaults.standard.set(newValue, forKey: Self.networkKey) }
+    }
+
+    var address: String {
+        var host = "127.0.0.1"
+        if allowNetwork, let name = ProcessInfo.processInfo.hostName.split(separator: ".").first {
+            host = String(name) + ".local"
+        }
+        return "http://\(host):\(Self.port)"
+    }
+
+    func menu() -> NSMenuItem {
+        let item = NSMenuItem(title: "Local Server", action: nil, keyEquivalent: "")
+        let menu = NSMenu(title: "Local Server")
+        let statusItem = NSMenuItem(title: "", action: nil, keyEquivalent: "")
+        statusItem.isEnabled = false
+        menu.addItem(statusItem)
+        menu.addItem(NSMenuItem.separator())
+        let enabledItem = NSMenuItem(title: "Answer Requests from Other Apps", action: #selector(toggleEnabled), keyEquivalent: "")
+        enabledItem.target = self
+        menu.addItem(enabledItem)
+        let networkItem = NSMenuItem(title: "Allow Other Computers on the Network", action: #selector(toggleNetwork), keyEquivalent: "")
+        networkItem.target = self
+        menu.addItem(networkItem)
+        let copyItem = NSMenuItem(title: "Copy Server Address", action: #selector(copyAddress), keyEquivalent: "")
+        copyItem.target = self
+        menu.addItem(copyItem)
+        item.submenu = menu
+        self.statusItem = statusItem; self.enabledItem = enabledItem; self.networkItem = networkItem
+        refreshMenu()
+        return item
+    }
+
+    /// A row under the window's status line: start or stop the server, and
+    /// its address once it runs.
+    func addControls(to view: NSView, below top: CGFloat) {
+        let y = top - 12 - 24
+        let button = NSButton(title: "Start Server", target: self, action: #selector(toggleEnabled))
+        button.bezelStyle = .rounded
+        button.controlSize = .small
+        button.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
+        button.frame = NSRect(x: 26, y: y, width: 104, height: 24)
+        button.toolTip = "Let other apps send photos to Inject Z and get stereo images back. Inject Z → Local Server has more options."
+        view.addSubview(button)
+        let field = NSTextField(labelWithString: "")
+        field.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
+        field.textColor = .secondaryLabelColor
+        field.lineBreakMode = .byTruncatingTail
+        field.isSelectable = true
+        field.frame = NSRect(x: 136, y: y + 4, width: 370, height: 16)
+        view.addSubview(field)
+        let copy = NSButton(title: "Copy", target: self, action: #selector(copyAddress))
+        copy.bezelStyle = .rounded
+        copy.controlSize = .small
+        copy.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
+        copy.frame = NSRect(x: 510, y: y, width: 64, height: 24)
+        copy.toolTip = "Copy the server address"
+        view.addSubview(copy)
+        startButton = button; statusField = field; copyButton = copy
+        refreshMenu()
+    }
+
+    private func refreshMenu() {
+        let update = {
+            self.statusItem?.title = "Status: " + self.status
+            self.enabledItem?.state = self.enabled ? .on : .off
+            self.networkItem?.state = self.allowNetwork ? .on : .off
+            self.startButton?.title = self.enabled ? "Stop Server" : "Start Server"
+            self.statusField?.stringValue = "Local server: " + self.status
+            self.copyButton?.isHidden = !self.enabled || self.status.hasPrefix("Could not")
+        }
+        if Thread.isMainThread { update() } else { DispatchQueue.main.async(execute: update) }
+    }
+
+    private func setStatus(_ text: String) {
+        networkQueue.async { self.status = text; self.refreshMenu() }
+    }
+
+    @objc private func toggleEnabled() {
+        enabled.toggle()
+        enabled ? start() : stop()
+    }
+
+    @objc private func toggleNetwork() {
+        allowNetwork.toggle()
+        if enabled { stop(); start() } else { refreshMenu() }
+    }
+
+    @objc private func copyAddress() {
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(address, forType: .string)
+    }
+
+    func startIfEnabled() {
+        if enabled { start() } else { refreshMenu() }
+    }
+
+    func start() {
+        guard listener == nil, let port = NWEndpoint.Port(rawValue: Self.port) else { return }
+        let parameters = NWParameters.tcp
+        parameters.allowLocalEndpointReuse = true
+        do {
+            let made: NWListener
+            if allowNetwork {
+                made = try NWListener(using: parameters, on: port)
+            } else {
+                parameters.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: port)
+                made = try NWListener(using: parameters)
+            }
+            made.newConnectionHandler = { [weak self] connection in self?.accept(connection) }
+            made.stateUpdateHandler = { [weak self] state in
+                guard let self = self else { return }
+                switch state {
+                case .ready: self.setStatus("Running at " + self.address)
+                case .failed(let error):
+                    self.setStatus("Could not start (\(error.localizedDescription)). Is another app using port \(Self.port)?")
+                    DispatchQueue.main.async { self.stop(keepStatus: true) }
+                default: break
+                }
+            }
+            listener = made
+            made.start(queue: networkQueue)
+        } catch {
+            setStatus("Could not start: \(error.localizedDescription)")
+        }
+    }
+
+    func stop(keepStatus: Bool = false) {
+        listener?.cancel()
+        listener = nil
+        if !keepStatus { setStatus("Off") }
+    }
+
+    // MARK: HTTP
+
+    private struct Request {
+        let method: String
+        let path: String
+        let headers: [String: String]
+        let body: Data
+    }
+
+    private struct Reply {
+        var status: Int
+        var contentType: String
+        var body: Data
+        var extraHeaders: [String: String] = [:]
+
+        static func json(_ status: Int, _ object: [String: Any]) -> Reply {
+            let data = (try? JSONSerialization.data(withJSONObject: object, options: [.sortedKeys])) ?? Data("{}".utf8)
+            return Reply(status: status, contentType: "application/json", body: data)
+        }
+        static func error(_ status: Int, _ message: String) -> Reply { json(status, ["error": message]) }
+    }
+
+    private enum Parsed { case incomplete, complete(Request), failed(Reply) }
+
+    private func accept(_ connection: NWConnection) {
+        guard connections < Self.maxConnections else {
+            connection.start(queue: networkQueue)
+            send(.error(503, "Inject Z is busy with other photos. Try again later."), on: connection)
+            return
+        }
+        connections += 1
+        connection.stateUpdateHandler = { [weak self] state in
+            switch state {
+            case .failed: connection.cancel()
+            case .cancelled:
+                self?.connections -= 1
+                connection.stateUpdateHandler = nil
+            default: break
+            }
+        }
+        connection.start(queue: networkQueue)
+        let received = ReceiveState()
+        // A stalled upload would otherwise hold its connection slot forever.
+        networkQueue.asyncAfter(deadline: .now() + Self.receiveTimeout) {
+            if !received.done { connection.cancel() }
+        }
+        receive(connection, buffer: Data(), state: received)
+    }
+
+    /// Network queue only.
+    private final class ReceiveState { var done = false }
+
+    private func receive(_ connection: NWConnection, buffer: Data, state: ReceiveState) {
+        connection.receive(minimumIncompleteLength: 1, maximumLength: 1 << 20) { [weak self] data, _, isComplete, error in
+            guard let self = self else { return }
+            var buffer = buffer
+            if let data = data { buffer.append(data) }
+            if error != nil { connection.cancel(); return }
+            switch self.parse(buffer) {
+            case .incomplete:
+                if isComplete { connection.cancel() } else { self.receive(connection, buffer: buffer, state: state) }
+            case .failed(let reply):
+                state.done = true
+                self.send(reply, on: connection)
+            case .complete(let request):
+                state.done = true
+                self.handle(request) { reply in self.send(reply, on: connection) }
+            }
+        }
+    }
+
+    private func parse(_ buffer: Data) -> Parsed {
+        guard let headerEnd = buffer.range(of: Data("\r\n\r\n".utf8)) else {
+            return buffer.count > Self.maxHeader ? .failed(.error(431, "Request headers are too large.")) : .incomplete
+        }
+        guard headerEnd.lowerBound - buffer.startIndex <= Self.maxHeader else {
+            return .failed(.error(431, "Request headers are too large."))
+        }
+        guard let head = String(data: buffer[buffer.startIndex..<headerEnd.lowerBound], encoding: .utf8) else {
+            return .failed(.error(400, "Could not read the request."))
+        }
+        let lines = head.components(separatedBy: "\r\n")
+        let parts = lines.first?.split(separator: " ") ?? []
+        guard parts.count >= 2 else { return .failed(.error(400, "Could not read the request.")) }
+        var headers: [String: String] = [:]
+        for line in lines.dropFirst() {
+            guard let colon = line.firstIndex(of: ":") else { continue }
+            headers[line[..<colon].lowercased()] = line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces)
+        }
+        if headers["transfer-encoding"] != nil {
+            return .failed(.error(411, "Send the photo with a Content-Length header."))
+        }
+        let length = Int(headers["content-length"] ?? "0") ?? -1
+        guard length >= 0 else { return .failed(.error(400, "Invalid Content-Length.")) }
+        guard length <= Self.maxBody else { return .failed(.error(413, "The photo is too large.")) }
+        let bodyStart = headerEnd.upperBound
+        guard buffer.count - (bodyStart - buffer.startIndex) >= length else { return .incomplete }
+        let body = buffer.subdata(in: bodyStart..<(bodyStart + length))
+        var path = String(parts[1])
+        if let query = path.firstIndex(of: "?") { path = String(path[..<query]) }
+        return .complete(Request(method: String(parts[0]).uppercased(), path: path, headers: headers, body: body))
+    }
+
+    private func send(_ reply: Reply, on connection: NWConnection) {
+        let reasons = [200: "OK", 400: "Bad Request", 404: "Not Found", 405: "Method Not Allowed", 411: "Length Required",
+                       413: "Payload Too Large", 415: "Unsupported Media Type", 431: "Request Header Fields Too Large",
+                       500: "Internal Server Error", 503: "Service Unavailable"]
+        var head = "HTTP/1.1 \(reply.status) \(reasons[reply.status] ?? "Error")\r\n"
+        var headers = reply.extraHeaders
+        headers["Content-Type"] = reply.contentType
+        headers["Content-Length"] = String(reply.body.count)
+        headers["Connection"] = "close"
+        for (name, value) in headers.sorted(by: { $0.key < $1.key }) { head += "\(name): \(value)\r\n" }
+        head += "\r\n"
+        var data = Data(head.utf8)
+        data.append(reply.body)
+        connection.send(content: data, completion: .contentProcessed { _ in connection.cancel() })
+    }
+
+    private func handle(_ request: Request, reply: @escaping (Reply) -> Void) {
+        switch (request.method, request.path) {
+        case ("GET", "/health"):
+            DispatchQueue.main.async { reply(self.health()) }
+        case ("POST", "/transform"):
+            transform(request, reply: reply)
+        case (_, "/health"), (_, "/transform"):
+            reply(.error(405, "Method not allowed."))
+        default:
+            reply(.error(404, "Not found. Use GET /health or POST /transform."))
+        }
+    }
+
+    // MARK: Endpoints
+
+    private var version: String {
+        Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "unknown"
+    }
+
+    /// Main thread: reads the engine picked in the window.
+    private func engineState() -> (engine: String, error: String?) {
+        // The server starts only after the window is built.
+        guard let app = app else { return ("", "Inject Z is still starting.") }
+        let root = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("InjectZ")
+        let engines = ["SHARP", "IW3", "Reframe"]
+        let selected = app.enginePopup.indexOfSelectedItem
+        // Like Convert, refuse while an editor session runs, whatever the engine.
+        if app.sharpDepthEditor?.task.isRunning == true {
+            return (engines.indices.contains(selected) ? engines[selected] : "",
+                    "The SHARP Manual Depth Editor is open. Close its session to convert photos for other apps.")
+        }
+        switch selected {
+        case 0:
+            let ready = ["injectz_engine.py", "injectz_sharp_render.py", "Models/SHARP/sharp_2572gikvuh.pt"]
+                .allSatisfy { FileManager.default.fileExists(atPath: root.appendingPathComponent($0).path) }
+                && FileManager.default.isExecutableFile(atPath: root.appendingPathComponent("Runtime/python/bin/python3").path)
+            return ("SHARP", ready ? nil : "SHARP is not installed.")
+        case 1:
+            let ready = FileManager.default.isExecutableFile(atPath: root.appendingPathComponent("Development/IW3/python/bin/python").path)
+                && FileManager.default.fileExists(atPath: root.appendingPathComponent("Development/IW3/nunif/iw3/__main__.py").path)
+            if !ready { return ("IW3", "IW3 is not installed.") }
+            if app.iw3ModelInstall?.isRunning == true { return ("IW3", "An IW3 model is being installed.") }
+            if let model = app.iw3ModelPopup.titleOfSelectedItem,
+               ["missing", "video_only", "unsupported"].contains(app.iw3ModelStates[model] ?? "unknown") {
+                return ("IW3", "The IW3 model \(model) is not available for photos. Choose another model in Inject Z.")
+            }
+            return ("IW3", nil)
+        default:
+            return ("Reframe", "Reframe cannot answer other apps. Choose SHARP or IW3 in Inject Z.")
+        }
+    }
+
+    private func health() -> Reply {
+        let state = engineState()
+        var body: [String: Any] = ["ok": state.error == nil, "kind": "stereo", "name": "Inject Z",
+                                   "version": version, "engine": state.engine]
+        if let error = state.error { body["error"] = error }
+        return .json(200, body)
+    }
+
+    private func transform(_ request: Request, reply: @escaping (Reply) -> Void) {
+        guard let contentType = request.headers["content-type"],
+              contentType.lowercased().hasPrefix("multipart/form-data"),
+              let fields = Self.multipartFields(request.body, contentType: contentType) else {
+            reply(.error(400, "Send the photo as multipart/form-data with a field named file.")); return
+        }
+        guard let file = fields["file"], !file.data.isEmpty else {
+            reply(.error(400, "Send the photo in a field named file.")); return
+        }
+        guard let source = CGImageSourceCreateWithData(file.data as CFData, nil), CGImageSourceGetCount(source) > 0,
+              let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+              let width = properties[kCGImagePropertyPixelWidth] as? Int,
+              let height = properties[kCGImagePropertyPixelHeight] as? Int, width > 0, height > 0 else {
+            reply(.error(400, "The file is not a photo Inject Z can read.")); return
+        }
+        guard width <= Self.maxPhotoPixels / height else {
+            reply(.error(413, "The photo is too large (\(width) x \(height) pixels).")); return
+        }
+        // Optional: SHARP picks the depth for this photo so nearest to farthest
+        // spans this share of the eye width, whatever the window's Depth shows.
+        var depthTarget: Double?
+        if let field = fields["depth_target"] {
+            let text = String(decoding: field.data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+            guard let value = Double(text), value.isFinite, (0.001...0.1).contains(value) else {
+                reply(.error(400, "depth_target must be a share of one eye's width from 0.001 to 0.1.")); return
+            }
+            depthTarget = value
+        }
+        // Runs on the network queue, like the decrement below.
+        guard pending < Self.maxPending else {
+            reply(.error(503, "Inject Z is busy with other photos. Try again later.")); return
+        }
+        pending += 1
+        let maxPixels = fields["max_pixels"].flatMap { Int(String(decoding: $0.data, as: UTF8.self).trimmingCharacters(in: .whitespaces)) }
+        workQueue.async {
+            self.setStatus("Converting a photo for another app…")
+            let result = self.convert(file.data, filename: file.filename, maxPixels: maxPixels, depthTarget: depthTarget)
+            self.setStatus(self.listener == nil ? "Off" : "Running at " + self.address)
+            self.networkQueue.async { self.pending -= 1 }
+            reply(result)
+        }
+    }
+
+    /// Work queue. Runs the engine like the window does, then returns the
+    /// parallel render as a JPEG, scaled down to max_pixels if given.
+    /// depthTarget, if given, sets SHARP's auto depth target for this photo.
+    private func convert(_ photoData: Data, filename: String?, maxPixels: Int?, depthTarget: Double?) -> Reply {
+        let fm = FileManager.default
+        let root = fm.homeDirectoryForCurrentUser.appendingPathComponent("InjectZ")
+        // Name the photo after its contents: SHARP caches by file name, so the
+        // same photo reuses its reconstruction and a different one never does.
+        let digest = SHA256.hash(data: photoData).map { String(format: "%02x", $0) }.joined()
+        let stem = "InjectZ-API-" + digest.prefix(20)
+        var ext = (filename as NSString?)?.pathExtension.lowercased() ?? ""
+        if !["jpg", "jpeg", "png", "heic", "heif", "tif", "tiff"].contains(ext) { ext = "jpg" }
+        let work = fm.temporaryDirectory.appendingPathComponent("InjectZ-API-" + UUID().uuidString)
+        let photo = work.appendingPathComponent(stem).appendingPathExtension(ext)
+        defer { try? fm.removeItem(at: work) }
+        do {
+            try fm.createDirectory(at: work, withIntermediateDirectories: true)
+            try photoData.write(to: photo)
+        } catch {
+            return .error(500, "Could not save the photo: \(error.localizedDescription)")
+        }
+
+        var made: Result<AppDelegate.EngineCommand, AppDelegate.EngineCommandError>?
+        var engine = ""
+        // One engine run at a time across the window and the server: wait while
+        // the window converts (up to 10 minutes), then claim the engine.
+        let waitUntil = Date().addingTimeInterval(600)
+        var windowBusy = true
+        while windowBusy {
+            DispatchQueue.main.sync {
+                guard let app = self.app else { windowBusy = false; return }
+                windowBusy = app.batchActive || !app.convertButton.isEnabled || app.iw3VideoProcess?.isRunning == true
+                if windowBusy { return }
+                let state = self.engineState()
+                engine = state.engine
+                if let error = state.error { made = .failure(AppDelegate.EngineCommandError(message: error)); return }
+                made = app.makeEngineCommand(photo: photo, isIW3: state.engine == "IW3", depthMapOnly: false,
+                                             autoDepthTarget: depthTarget)
+                if case .success = made { self.converting = true }
+            }
+            if windowBusy {
+                guard Date() < waitUntil else { return .error(503, "Inject Z is busy with a conversion in its window.") }
+                Thread.sleep(forTimeInterval: 1)
+            }
+        }
+        let command: AppDelegate.EngineCommand
+        switch made {
+        case .success(let value)?: command = value
+        case .failure(let error)?: return .error(503, error.message)
+        case nil: return .error(503, "Inject Z is still starting.")
+        }
+        defer { DispatchQueue.main.async { self.converting = false } }
+        defer { try? fm.removeItem(at: command.outputDir) }
+        let cached = engine == "SHARP" && fm.fileExists(atPath: root.appendingPathComponent("cache/sharp/\(stem).ply").path)
+
+        let task = Process()
+        task.executableURL = command.executable
+        task.currentDirectoryURL = command.workingDirectory
+        task.arguments = command.arguments
+        task.environment = command.environment
+        let log = work.appendingPathComponent("engine.log")
+        fm.createFile(atPath: log.path, contents: nil)
+        guard let handle = FileHandle(forWritingAtPath: log.path) else { return .error(500, "Could not start the engine.") }
+        task.standardOutput = handle; task.standardError = handle
+        do { try task.run() } catch {
+            try? handle.close()
+            return .error(500, "Could not start the engine: \(error.localizedDescription)")
+        }
+        task.waitUntilExit()
+        try? handle.close()
+        guard task.terminationStatus == 0 else {
+            let text = (try? String(contentsOf: log, encoding: .utf8)) ?? ""
+            let last = text.split(separator: "\n").last.map(String.init) ?? ""
+            return .error(500, "\(engine) conversion failed." + (last.isEmpty ? "" : " " + last))
+        }
+
+        let images = ((try? fm.contentsOfDirectory(at: command.outputDir, includingPropertiesForKeys: nil)) ?? [])
+            .filter { ["png", "jpg", "jpeg"].contains($0.pathExtension.lowercased()) }
+            .sorted { $0.lastPathComponent < $1.lastPathComponent }
+        guard let render = images.first(where: { $0.lastPathComponent.contains("_Parallel_") }) ?? images.first else {
+            return .error(500, "\(engine) finished, but no stereo image was found.")
+        }
+        guard let jpeg = Self.jpeg(from: render, maxPixels: maxPixels) else {
+            return .error(500, "Could not encode the stereo image.")
+        }
+        var reply = Reply(status: 200, contentType: "image/jpeg", body: jpeg)
+        reply.extraHeaders["Content-Disposition"] = "attachment; filename=\"stereo.jpg\""
+        reply.extraHeaders["X-Result-Cached"] = cached ? "1" : "0"
+        return reply
+    }
+
+    /// Side-by-side JPEG; scaled down (never up) to at most maxPixels, width kept even.
+    private static func jpeg(from url: URL, maxPixels: Int?) -> Data? {
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
+              var image = CGImageSourceCreateImageAtIndex(source, 0, nil) else { return nil }
+        let pixels = image.width * image.height
+        if let maxPixels = maxPixels, maxPixels > 0, pixels > maxPixels {
+            let scale = (Double(maxPixels) / Double(pixels)).squareRoot()
+            var width = Int(Double(image.width) * scale)
+            width -= width % 2
+            let height = max(1, Int(Double(image.height) * scale))
+            let space = image.colorSpace ?? CGColorSpace(name: CGColorSpace.sRGB)!
+            guard width >= 2,
+                  let context = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 0,
+                                          space: space, bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue) else { return nil }
+            context.interpolationQuality = .high
+            context.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
+            guard let scaled = context.makeImage() else { return nil }
+            image = scaled
+        }
+        let data = NSMutableData()
+        guard let destination = CGImageDestinationCreateWithData(data, UTType.jpeg.identifier as CFString, 1, nil) else { return nil }
+        CGImageDestinationAddImage(destination, image, [kCGImageDestinationLossyCompressionQuality: 0.95] as CFDictionary)
+        guard CGImageDestinationFinalize(destination) else { return nil }
+        return data as Data
+    }
+
+    private struct Field { let data: Data; let filename: String? }
+
+    private static func multipartFields(_ body: Data, contentType: String) -> [String: Field]? {
+        guard let boundaryPart = contentType.components(separatedBy: ";")
+                .map({ $0.trimmingCharacters(in: .whitespaces) })
+                .first(where: { $0.lowercased().hasPrefix("boundary=") }) else { return nil }
+        var boundary = String(boundaryPart.dropFirst("boundary=".count))
+        if boundary.hasPrefix("\"") && boundary.hasSuffix("\"") && boundary.count >= 2 { boundary = String(boundary.dropFirst().dropLast()) }
+        let delimiter = Data(("--" + boundary).utf8)
+        let separator = Data("\r\n\r\n".utf8)
+        var fields: [String: Field] = [:]
+        var cursor = body.startIndex
+        guard let first = body.range(of: delimiter, in: cursor..<body.endIndex) else { return nil }
+        cursor = first.upperBound
+        while let next = body.range(of: delimiter, in: cursor..<body.endIndex) {
+            var part = body.subdata(in: cursor..<next.lowerBound)
+            cursor = next.upperBound
+            // Each part starts after the delimiter's CRLF and ends before the next one's.
+            if part.starts(with: Data("\r\n".utf8)) { part.removeFirst(2) }
+            if part.count >= 2 && part.suffix(2) == Data("\r\n".utf8) { part.removeLast(2) }
+            guard let split = part.range(of: separator),
+                  let head = String(data: part[part.startIndex..<split.lowerBound], encoding: .utf8) else { continue }
+            let disposition = head.components(separatedBy: "\r\n")
+                .first(where: { $0.lowercased().hasPrefix("content-disposition:") }) ?? ""
+            func attribute(_ name: String) -> String? {
+                guard let range = disposition.range(of: " \(name)=\"") ?? disposition.range(of: ";\(name)=\"") else { return nil }
+                let rest = disposition[range.upperBound...]
+                return rest.firstIndex(of: "\"").map { String(rest[..<$0]) }
+            }
+            guard let name = attribute("name") else { continue }
+            fields[name] = Field(data: part.subdata(in: split.upperBound..<part.endIndex), filename: attribute("filename"))
+        }
+        return fields
+    }
+}

@@ -235,6 +235,22 @@ If asking for help, include the engine, selected model, depth, output formats an
 
 The guided installer is a preview, model licenses differ, and conversions are AI estimates rather than exact reconstructions. Individual photos may contain incorrect depth, halos or invented background areas. Multiple concurrent SHARP conversions are not supported safely by the current extension-lock handling. Use one conversion at a time, and keep your original photographs.
 
+## Send photos from other apps
+
+Other apps can send a photo to Inject Z and get a side-by-side stereo image back, for example a photo viewer or a script. Click **Start Server** at the bottom of the window, or choose **Inject Z → Local Server → Answer Requests from Other Apps**. Inject Z must stay open. The setting is remembered, and the server starts again the next time you open Inject Z.
+
+Each photo is converted with the engine and settings chosen in the window: SHARP or IW3, depth strength, stereo-window protection, SHARP edge softening and the advanced IW3 settings. The result is always one Parallel (left | right) JPEG without borders. Output formats, borders and wigglegram options are not used, and nothing is saved beside your photos. Photos are converted one at a time, and never while the window converts: a request waits for the window to finish, and **Convert**, **Generate Depth Map**, the SHARP Manual Depth Editor, IW3 video conversion, IW3 model installation and app updates are unavailable while a photo from another app converts. While the SHARP Manual Depth Editor is open, requests are refused; close its session first. Reframe cannot answer other apps: choose SHARP or IW3 while the server is on.
+
+SHARP keeps each photo's reconstruction in `~/InjectZ/cache/sharp`, as it does for the window, so a photo sent again is ready in seconds. Delete files there to free space.
+
+The server address is `http://127.0.0.1:8768`. Once the server runs, the line next to the button shows its address and **Copy** puts it on the clipboard (also **Inject Z → Local Server → Copy Server Address**). To let other computers on your network use it, also choose **Allow Other Computers on the Network**; macOS may ask whether Inject Z may accept incoming connections. Anyone on that network can then send photos, so turn it on only on a network you trust.
+
+For developers: `GET /health` answers `{"ok": true, "kind": "stereo", ...}` when a conversion can start, or `"ok": false` with an `error`. `POST /transform` takes multipart form data with the photo in a field named `file` and an optional `max_pixels` field, the largest image area to return. With SHARP, an optional `depth_target` field (0.001 to 0.1, for example `0.015`) sets the depth for that photo as the percentage choices do (0.015 is 1.5%), whatever **Depth** shows in the window; IW3 ignores it. It answers with the JPEG (header `X-Result-Cached: 1` when SHARP reused its reconstruction) or JSON `{"error": "..."}`. Conversions can take a minute or more, so allow a long timeout.
+
+```
+curl -o stereo.jpg -F "file=@photo.jpg" http://127.0.0.1:8768/transform
+```
+
 ## App updates
 
 Choose **Help → Check for Updates…** to check for and install updates; the same command is also in the **Inject Z** menu. **Automatically Update While Closed** appears in both menus and controls the same setting. Finish a conversion and save or close the depth editor before installing an update. Models, runtimes, settings, saved sessions and the icon are retained. For troubleshooting, see `~/InjectZ/Updates/update.log` and `automatic.log`.

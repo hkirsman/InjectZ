@@ -1,3 +1,8 @@
+# 0.3.45 — Local server for other apps
+
+- Add **Inject Z → Local Server**: other apps can send a photo over HTTP (`GET /health`, `POST /transform`) and get a Parallel JPEG back, made with the engine and settings chosen in the window. Off by default; this Mac only unless network access is turned on.
+- `POST /transform` takes an optional `depth_target` field: with SHARP, that request aims at its own depth percentage (0.03 is 3%).
+
 # 0.3.44 — Percentage depth for IW3 and Reframe
 
 - Offer the same percentage depth choices for photo conversions in IW3 and Apple Reframe, preserving older saved settings.
